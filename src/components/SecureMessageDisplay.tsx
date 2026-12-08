@@ -8,6 +8,14 @@ interface SecureMessageDisplayProps {
   message: string;
   /** Optional className for the outer container. */
   className?: string;
+  /**
+   * Cinematic typewriter effect: when true, the text draws itself character
+   * by character on the canvas (~msPerChar per character). Watermark is
+   * redrawn every frame so it always covers whatever text is visible.
+   */
+  typewriter?: boolean;
+  /** Milliseconds per character for the typewriter effect (default 24). */
+  msPerChar?: number;
 }
 
 const FONT_STACK = "'Inter', 'Segoe UI', system-ui, sans-serif";
@@ -34,6 +42,8 @@ const CANVAS_WIDTH = 640;
 export default function SecureMessageDisplay({
   message,
   className = "",
+  typewriter = false,
+  msPerChar = 24,
 }: SecureMessageDisplayProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
@@ -48,91 +58,146 @@ export default function SecureMessageDisplay({
   /* ------------------------------------------------------------------ */
   /* Canvas rendering (text + manual wrapping + watermark overlay)       */
   /* ------------------------------------------------------------------ */
-  const renderCanvas = useCallback(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
 
-    // Hi-DPI support.
-    const dpr = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
+  /** Wrap `text` into canvas lines given the current font/maxWidth. */
+  const wrapText = useCallback(
+    (ctx: CanvasRenderingContext2D, text: string): string[] => {
+      const maxWidth = CANVAS_WIDTH - PADDING_X * 2;
 
-    // --- Manual word wrap -------------------------------------------------
-    ctx.font = `${FONT_SIZE}px ${FONT_STACK}`;
-    const maxWidth = CANVAS_WIDTH - PADDING_X * 2;
+      const wrapLine = (line: string): string[] => {
+        const words = line.split(/\s+/).filter(Boolean);
+        if (words.length === 0) return [""];
+        const out: string[] = [];
+        let current = words[0];
+        for (let i = 1; i < words.length; i++) {
+          const candidate = `${current} ${words[i]}`;
+          if (ctx.measureText(candidate).width <= maxWidth) {
+            current = candidate;
+          } else {
+            out.push(current);
+            current = words[i];
+          }
+        }
+        out.push(current);
+        return out;
+      };
 
-    const wrapLine = (line: string): string[] => {
-      const words = line.split(/\s+/).filter(Boolean);
-      if (words.length === 0) return [""];
-      const out: string[] = [];
-      let current = words[0];
-      for (let i = 1; i < words.length; i++) {
-        const candidate = `${current} ${words[i]}`;
-        if (ctx.measureText(candidate).width <= maxWidth) {
-          current = candidate;
-        } else {
-          out.push(current);
-          current = words[i];
+      // Handle explicit newlines first, then wrap each logical line.
+      const lines: string[] = [];
+      for (const rawLine of text.split("\n")) {
+        lines.push(...wrapLine(rawLine));
+      }
+      return lines;
+    },
+    []
+  );
+
+  /** Paint one frame. `visibleChars` limits how much of the message is drawn. */
+  const paintFrame = useCallback(
+    (visibleChars: number) => {
+      const canvas = canvasRef.current;
+      if (!canvas) return;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return;
+
+      // Hi-DPI support.
+      const dpr = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
+
+      // --- Manual word wrap (computed on FULL text so layout never shifts) ---
+      ctx.font = `${FONT_SIZE}px ${FONT_STACK}`;
+      const fullLines = wrapText(ctx, message);
+      const shownText = visibleChars >= message.length ? message : message.slice(0, visibleChars);
+      const shownLines = wrapText(ctx, shownText);
+
+      const height = Math.max(fullLines.length * LINE_HEIGHT + PADDING_Y * 2, 160);
+
+      canvas.width = Math.round(CANVAS_WIDTH * dpr);
+      canvas.height = Math.round(height * dpr);
+      canvas.style.width = `${CANVAS_WIDTH}px`;
+      canvas.style.height = `${height}px`;
+      ctx.scale(dpr, dpr);
+
+      // --- Background ---------------------------------------------------------
+      ctx.clearRect(0, 0, CANVAS_WIDTH, height);
+      ctx.fillStyle = "#0f172a"; // slate-900-ish background
+      ctx.fillRect(0, 0, CANVAS_WIDTH, height);
+
+      // --- Message text ---------------------------------------------------------
+      ctx.font = `${FONT_SIZE}px ${FONT_STACK}`;
+      ctx.fillStyle = "#e2e8f0"; // slate-200
+      ctx.textBaseline = "middle";
+      shownLines.forEach((line, idx) => {
+        ctx.fillText(line, PADDING_X, PADDING_Y + idx * LINE_HEIGHT + LINE_HEIGHT / 2);
+      });
+
+      // Blinking caret at the typing position while animating.
+      if (visibleChars < message.length && shownLines.length > 0) {
+        const lastLine = shownLines[shownLines.length - 1];
+        const caretX =
+          PADDING_X + ctx.measureText(lastLine).width + 3;
+        const caretY =
+          PADDING_Y + (shownLines.length - 1) * LINE_HEIGHT + LINE_HEIGHT / 2;
+        if (Math.floor(Date.now() / (msPerChar * 2)) % 2 === 0) {
+          ctx.fillRect(caretX, caretY - FONT_SIZE / 2, 2, FONT_SIZE);
         }
       }
-      out.push(current);
-      return out;
-    };
 
-    // Handle explicit newlines first, then wrap each logical line.
-    const lines: string[] = [];
-    for (const rawLine of message.split("\n")) {
-      lines.push(...wrapLine(rawLine));
-    }
+      // --- Diagonal repeating watermark (opacity 0.05) --------------------------
+      // Redrawn every frame so it always overlays whatever text is visible.
+      ctx.save();
+      ctx.globalAlpha = 0.05;
+      ctx.fillStyle = "#ffffff";
+      ctx.font = `bold 16px ${FONT_STACK}`;
+      ctx.textBaseline = "alphabetic";
 
-    const height = Math.max(lines.length * LINE_HEIGHT + PADDING_Y * 2, 160);
+      // Rotate around canvas center and tile the watermark across a large area.
+      ctx.translate(CANVAS_WIDTH / 2, height / 2);
+      ctx.rotate(-Math.PI / 6); // -30 degrees
+      ctx.translate(-CANVAS_WIDTH, -height); // overdraw to cover rotated bounds
 
-    canvas.width = Math.round(CANVAS_WIDTH * dpr);
-    canvas.height = Math.round(height * dpr);
-    canvas.style.width = `${CANVAS_WIDTH}px`;
-    canvas.style.height = `${height}px`;
-    ctx.scale(dpr, dpr);
-
-    // --- Background ---------------------------------------------------------
-    ctx.clearRect(0, 0, CANVAS_WIDTH, height);
-    ctx.fillStyle = "#0f172a"; // slate-900-ish background
-    ctx.fillRect(0, 0, CANVAS_WIDTH, height);
-
-    // --- Message text ---------------------------------------------------------
-    ctx.font = `${FONT_SIZE}px ${FONT_STACK}`;
-    ctx.fillStyle = "#e2e8f0"; // slate-200
-    ctx.textBaseline = "middle";
-    lines.forEach((line, idx) => {
-      ctx.fillText(line, PADDING_X, PADDING_Y + idx * LINE_HEIGHT + LINE_HEIGHT / 2);
-    });
-
-    // --- Diagonal repeating watermark (opacity 0.05) --------------------------
-    ctx.save();
-    ctx.globalAlpha = 0.05;
-    ctx.fillStyle = "#ffffff";
-    ctx.font = `bold 16px ${FONT_STACK}`;
-    ctx.textBaseline = "alphabetic";
-
-    // Rotate around canvas center and tile the watermark across a large area.
-    ctx.translate(CANVAS_WIDTH / 2, height / 2);
-    ctx.rotate(-Math.PI / 6); // -30 degrees
-    ctx.translate(-CANVAS_WIDTH, -height); // overdraw to cover rotated bounds
-
-    const stepX = 380;
-    const stepY = 120;
-    for (let y = 0; y < height * 2; y += stepY) {
-      for (let x = 0; x < CANVAS_WIDTH * 2; x += stepX) {
-        // Offset alternate rows for a brick-like pattern.
-        const offset = (y / stepY) % 2 === 0 ? 0 : stepX / 2;
-        ctx.fillText(watermarkText, x + offset, y);
+      const stepX = 380;
+      const stepY = 120;
+      for (let y = 0; y < height * 2; y += stepY) {
+        for (let x = 0; x < CANVAS_WIDTH * 2; x += stepX) {
+          // Offset alternate rows for a brick-like pattern.
+          const offset = (y / stepY) % 2 === 0 ? 0 : stepX / 2;
+          ctx.fillText(watermarkText, x + offset, y);
+        }
       }
-    }
-    ctx.restore();
-  }, [message, watermarkText]);
+      ctx.restore();
+    },
+    [message, watermarkText, wrapText, msPerChar]
+  );
 
   useEffect(() => {
-    renderCanvas();
-  }, [renderCanvas]);
+    if (!typewriter) {
+      paintFrame(Infinity);
+      return;
+    }
+
+    // --- Typewriter animation loop ---------------------------------------
+    // Advance one character every `msPerChar` ms using rAF timestamps so it
+    // stays smooth and self-corrects if frames are dropped.
+    let raf = 0;
+    let cancelled = false;
+    const total = message.length;
+    const start = performance.now();
+
+    const tick = (now: number) => {
+      if (cancelled) return;
+      const visible = Math.min(total, Math.floor((now - start) / msPerChar));
+      paintFrame(visible);
+      if (visible < total) {
+        raf = requestAnimationFrame(tick);
+      }
+    };
+    raf = requestAnimationFrame(tick);
+
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(raf);
+    };
+  }, [typewriter, paintFrame, message, msPerChar]);
 
   /* ------------------------------------------------------------------ */
   /* Anti-copy / anti-select / keyboard blocking                         */
