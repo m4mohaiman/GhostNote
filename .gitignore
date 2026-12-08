@@ -1,6 +1,8 @@
 node_modules/
 .next/
 out/
+build/
+dist/
 *.tsbuildinfo
 .env
 .env.local
@@ -14,7 +16,7 @@ pnpm-debug.log*
 lerna-debug.log*
 .vscode/*
 !.vscode/extensions.json
-.idea
+.idea/
 .DS_Store
 *.suo
 *.ntvs*
